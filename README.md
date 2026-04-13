@@ -1,6 +1,6 @@
 # spotify-loop
 
-Spotify disables the repeat button during autoplay/radio mode. This Hammerspoon script adds a **Ctrl+L** hotkey that loops the currently playing track. It lets the song play to its literal end, detects the autoplay transition, and immediately replays the looped track.
+Spotify disables the repeat button during autoplay/radio mode. This Hammerspoon script adds a **Ctrl+L** hotkey that loops the currently playing track. It lets the song play to its literal end and immediately restarts the same track without relying on Spotify's autoplay transition.
 
 ## Setup
 
