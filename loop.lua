@@ -9,23 +9,49 @@ local state = {
     trackURI = nil,
     trackDuration = nil,
     restartCooldownUntil = nil,
-    prevApp = nil, -- last focused app before Spotify
+    lastKnownPos = nil,
+    lastSeenAt = nil,
 }
 
--- Track the previously focused app so we can switch back after Ctrl+L
-local appWatcher = hs.application.watcher.new(function(appName, eventType, app)
-    if eventType == hs.application.watcher.activated then
-        if app and app:bundleID() == "com.spotify.client" then
-            -- Spotify just got focus — prevApp is already set from the last non-Spotify activation
-        elseif app then
-            state.prevApp = app
+local LOG_PATH = os.getenv("HOME") .. "/.hammerspoon/hammerspoon-instrumentation.log"
+local SLOW_THRESHOLD = 0.10
+
+local function logLine(kind, name, detail)
+    local f = io.open(LOG_PATH, "a")
+    if not f then return end
+    f:write(string.format(
+        "%s [%s] spotify_loop.%s %s\n",
+        os.date("%Y-%m-%d %H:%M:%S"),
+        kind,
+        name,
+        detail or ""
+    ))
+    f:close()
+end
+
+local function instrument(name, fn)
+    return function(...)
+        local started = hs.timer.secondsSinceEpoch()
+        local ok, result = xpcall(fn, debug.traceback, ...)
+        local elapsed = hs.timer.secondsSinceEpoch() - started
+        if elapsed >= SLOW_THRESHOLD then
+            logLine("slow", name, string.format("%.3fs", elapsed))
         end
+        if not ok then
+            logLine("error", name, tostring(result))
+            error(result, 0)
+        end
+        return result
     end
-end)
-appWatcher:start()
+end
 
 local function spotify(cmd)
+    local started = hs.timer.secondsSinceEpoch()
     local ok, val = hs.osascript.applescript('tell application "Spotify" to ' .. cmd)
+    local elapsed = hs.timer.secondsSinceEpoch() - started
+    if elapsed >= SLOW_THRESHOLD then
+        logLine("slow", "applescript", string.format("%.3fs cmd=%s", elapsed, cmd))
+    end
     return ok and val or nil
 end
 
@@ -34,12 +60,25 @@ local function notify(msg)
 end
 
 local function restartCurrentTrack()
-    local frontApp = hs.application.frontmostApplication()
     state.restartCooldownUntil = hs.timer.secondsSinceEpoch() + 1.5
-    spotify('play track "' .. state.trackURI .. '"')
-    if frontApp and frontApp:bundleID() ~= "com.spotify.client" then
-        hs.timer.doAfter(0.1, function() frontApp:activate() end)
-    end
+    spotify("set player position to 0")
+    spotify("play")
+end
+
+local function recoverFromAutoplayAdvance()
+    state.restartCooldownUntil = hs.timer.secondsSinceEpoch() + 1.5
+    spotify("previous track")
+    hs.timer.doAfter(0.15, function()
+        if not state.active then return end
+        local cur = spotify("id of current track")
+        if cur ~= state.trackURI then
+            disable()
+            return
+        end
+
+        spotify("set player position to 0")
+        spotify("play")
+    end)
 end
 
 local function disable()
@@ -49,7 +88,31 @@ local function disable()
     state.trackURI = nil
     state.trackDuration = nil
     state.restartCooldownUntil = nil
+    state.lastKnownPos = nil
+    state.lastSeenAt = nil
     notify("Loop off")
+end
+
+local function shouldRecoverLoopFromTrackChange()
+    if not state.trackDuration or not state.lastKnownPos then
+        return false
+    end
+
+    local now = hs.timer.secondsSinceEpoch()
+    local age = state.lastSeenAt and (now - state.lastSeenAt) or math.huge
+    local estimatedPos = state.lastKnownPos + math.max(age, 0)
+    local endThreshold = math.max(1.0, math.min(2.0, state.trackDuration * 0.02))
+
+    return estimatedPos >= (state.trackDuration - endThreshold)
+end
+
+local function handleTrackMismatch()
+    if shouldRecoverLoopFromTrackChange() then
+        recoverFromAutoplayAdvance()
+        return
+    end
+
+    disable()
 end
 
 local function enable()
@@ -69,21 +132,22 @@ local function enable()
     state.trackURI = uri
     state.trackDuration = durMs / 1000
     state.restartCooldownUntil = nil
+    state.lastKnownPos = spotify("player position") or 0
+    state.lastSeenAt = hs.timer.secondsSinceEpoch()
 
-    state.watcher = hs.distributednotifications.new(function()
+    state.watcher = hs.distributednotifications.new(instrument("playback_notification", function()
         if not state.active then return end
-        hs.timer.doAfter(0.2, function()
+        hs.timer.doAfter(0.2, instrument("playback_notification_delayed", function()
             if not state.active then return end
             local cur = spotify("id of current track")
             if cur ~= state.trackURI then
-                -- User changed tracks — disable loop, let the new song play.
-                disable()
+                handleTrackMismatch()
             end
-        end)
-    end, "com.spotify.client.PlaybackStateChanged")
+        end))
+    end), "com.spotify.client.PlaybackStateChanged")
     state.watcher:start()
 
-    state.poller = hs.timer.doEvery(0.25, function()
+    state.poller = hs.timer.doEvery(0.25, instrument("poller", function()
         if not state.active then return end
 
         local now = hs.timer.secondsSinceEpoch()
@@ -93,7 +157,7 @@ local function enable()
 
         local cur = spotify("id of current track")
         if cur ~= state.trackURI then
-            disable()
+            handleTrackMismatch()
             return
         end
 
@@ -107,11 +171,14 @@ local function enable()
             return
         end
 
+        state.lastKnownPos = pos
+        state.lastSeenAt = now
+
         local remaining = state.trackDuration - pos
-        if remaining <= 0.35 then
+        if remaining <= 0.8 then
             restartCurrentTrack()
         end
-    end)
+    end))
 
     local name = spotify("name of current track") or "Unknown"
     notify("Looping: " .. name)
@@ -119,18 +186,10 @@ end
 
 local function toggle()
     if state.active then disable() else enable() end
-    -- Switch back to the app the user was on before they came to Spotify
-    if state.prevApp and state.prevApp:isRunning() then
-        hs.timer.doAfter(0.3, function()
-            if state.prevApp and state.prevApp:isRunning() then
-                state.prevApp:activate()
-            end
-        end)
-    end
 end
 
 -- Ctrl+L only when Spotify is focused. Loop continues in background after switching apps.
-hs.eventtap.new({hs.eventtap.event.types.keyDown}, function(event)
+hs.eventtap.new({hs.eventtap.event.types.keyDown}, instrument("eventtap", function(event)
     if event:getKeyCode() == 37 and event:getFlags().ctrl then
         local front = hs.application.frontmostApplication()
         if front and front:bundleID() == "com.spotify.client" then
@@ -139,4 +198,4 @@ hs.eventtap.new({hs.eventtap.event.types.keyDown}, function(event)
         end
     end
     return false
-end):start()
+end)):start()
